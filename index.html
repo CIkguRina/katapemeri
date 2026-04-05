@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="ms">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Misi Head-Tilting: Kata Pemeri</title>
+    
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision/vision_bundle.js" crossorigin="anonymous"></script>
+
+    <style>
+        :root {
+            --primary: #4CC9F0;
+            --secondary: #4895EF;
+            --ialah: #F72585; /* Pink untuk Ialah */
+            --adalah: #4361EE; /* Biru untuk Adalah */
+            --bg: #F0F3FA;
+        }
+
+        body {
+            font-family: 'Comic Sans MS', cursive, sans-serif;
+            background-color: var(--bg);
+            text-align: center;
+            margin: 0;
+            overflow: hidden;
+        }
+
+        #game-wrapper {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            padding: 20px;
+        }
+
+        /* Bekas Kamera */
+        #video-container {
+            position: relative;
+            width: 320px;
+            height: 240px;
+            border: 5px solid var(--secondary);
+            border-radius: 15px;
+            overflow: hidden;
+            background: #000;
+        }
+
+        video { transform: scaleX(-1); width: 100%; height: 100%; }
+
+        /* UI Soalan */
+        #question-card {
+            background: white;
+            padding: 20px;
+            border-radius: 20px;
+            box-shadow: 0 10px 20px rgba(0,0,0,0.1);
+            margin: 20px;
+            width: 80%;
+            max-width: 600px;
+        }
+
+        .sentence { font-size: 24px; font-weight: bold; color: #333; margin: 20px 0; }
+
+        .indicator-container {
+            display: flex;
+            justify-content: space-between;
+            width: 100%;
+            max-width: 500px;
+            margin-top: 10px;
+        }
+
+        .label {
+            padding: 15px 30px;
+            border-radius: 10px;
+            font-weight: bold;
+            color: white;
+            transition: 0.3s;
+            opacity: 0.3;
+        }
+
+        .active-ialah { opacity: 1; transform: rotate(-10deg) scale(1.1); background: var(--ialah); }
+        .active-adalah { opacity: 1; transform: rotate(10deg) scale(1.1); background: var(--adalah); }
+
+        #feedback {
+            position: fixed;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            font-size: 50px;
+            display: none;
+            z-index: 100;
+        }
+
+        .explanation { font-size: 16px; color: #555; font-style: italic; margin-top: 10px; }
+        
+        button {
+            padding: 10px 25px;
+            font-size: 18px;
+            background: var(--secondary);
+            color: white;
+            border: none;
+            border-radius: 50px;
+            cursor: pointer;
+            margin-top: 10px;
+        }
+    </style>
+</head>
+<body>
+
+<div id="game-wrapper">
+    <h1>🧠 Misi Head-Tilting!</h1>
+    <p>Condong Kepala ke <b>Kiri</b> untuk <b>IALAH</b> | <b>Kanan</b> untuk <b>ADALAH</b></p>
+
+    <div id="video-container">
+        <video id="webcam" autoplay playsinline></video>
+    </div>
+
+    <div class="indicator-container">
+        <div id="btn-ialah" class="label" style="background: var(--ialah);">⬅️ IALAH</div>
+        <div id="btn-adalah" class="label" style="background: var(--adalah);">ADALAH ➡️</div>
+    </div>
+
+    <div id="question-card">
+        <div id="score">Skor: 0</div>
+        <div class="sentence" id="sentence-text">Memuatkan soalan...</div>
+        <div id="explanation-text" class="explanation"></div>
+        <button id="next-btn" style="display:none;" onclick="nextQuestion()">Soalan Seterusnya ➔</button>
+    </div>
+</div>
+
+<div id="feedback"></div>
+
+<script type="module">
+    import { FaceLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision/vision_bundle.js";
+
+    const video = document.getElementById("webcam");
+    const sentenceText = document.getElementById("sentence-text");
+    const explanationText = document.getElementById("explanation-text");
+    const nextBtn = document.getElementById("next-btn");
+    const btnIalah = document.getElementById("btn-ialah");
+    const btnAdalah = document.getElementById("btn-adalah");
+    const feedback = document.getElementById("feedback");
+
+    let faceLandmarker;
+    let runningMode = "VIDEO";
+    let currentQuestion = 0;
+    let score = 0;
+    let canAnswer = true;
+
+    // --- KANDUNGAN SOALAN ---
+    const questions = [
+        { q: "Bapa saya ______ seorang jurutera.", a: "ialah", info: "'Ialah' digunakan sebelum Kata Nama." },
+        { q: "Hadiah ini ______ untuk ibu sempena Hari Guru.", a: "adalah", info: "'Adalah' digunakan sebelum Kata Sendi Nama (untuk)." },
+        { q: "Hobi kakak ______ membaca buku cerita.", a: "ialah", info: "'Membaca' di sini berfungsi sebagai frasa nama hobi." },
+        { q: "Keputusan itu ______ sangat adil.", a: "adalah", info: "'Adalah' digunakan sebelum Kata Adjektif (adil)." },
+        { q: "Rumah besar itu ______ milik keluarga Ali.", a: "adalah", info: "Gunakan 'adalah' sebelum frasa sendi nama." },
+        { q: "Ibu kota Malaysia ______ Kuala Lumpur.", a: "ialah", info: "Kuala Lumpur ialah Kata Nama Khas." }
+    ];
+
+    // --- INI LOGIK PENGESANAN WAJAH ---
+    async function setupFace() {
+        const filesetResolver = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision/wasm");
+        faceLandmarker = await FaceLandmarker.createFromOptions(filesetResolver, {
+            baseOptions: { modelAssetPath: `https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task` },
+            runningMode: runningMode,
+            numFaces: 1
+        });
+        startVideo();
+    }
+
+    function startVideo() {
+        navigator.mediaDevices.getUserMedia({ video: true }).then((stream) => {
+            video.srcObject = stream;
+            video.addEventListener("loadeddata", predictWebcam);
+        });
+    }
+
+    async function predictWebcam() {
+        let startTimeMs = performance.now();
+        if (faceLandmarker) {
+            const results = faceLandmarker.detectForVideo(video, startTimeMs);
+            if (results.faceLandmarks && results.faceLandmarks.length > 0) {
+                const landmarks = results.faceLandmarks[0];
+                
+                // Titik mata (Landmark 33 dan 263)
+                const leftEye = landmarks[33];
+                const rightEye = landmarks[263];
+
+                // Hitung perbezaan ketinggian (Y)
+                const diffY = leftEye.y - rightEye.y;
+
+                if (canAnswer) {
+                    if (diffY > 0.04) { // Condong Kiri
+                        highlightChoice("ialah");
+                        checkAnswer("ialah");
+                    } else if (diffY < -0.04) { // Condong Kanan
+                        highlightChoice("adalah");
+                        checkAnswer("adalah");
+                    } else {
+                        resetHighlight();
+                    }
+                }
+            }
+        }
+        window.requestAnimationFrame(predictWebcam);
+    }
+
+    // --- LOGIK PERMAINAN ---
+    function showQuestion() {
+        sentenceText.innerText = questions[currentQuestion].q;
+        explanationText.innerText = "";
+        nextBtn.style.display = "none";
+        canAnswer = true;
+    }
+
+    function checkAnswer(choice) {
+        canAnswer = false;
+        const correct = questions[currentQuestion].a;
+        
+        if (choice === correct) {
+            score++;
+            feedback.innerText = "✅ BETUL!";
+            feedback.style.color = "green";
+        } else {
+            feedback.innerText = "❌ CUBA LAGI";
+            feedback.style.color = "red";
+        }
+        
+        document.getElementById("score").innerText = `Skor: ${score}`;
+        explanationText.innerText = questions[currentQuestion].info;
+        feedback.style.display = "block";
+        
+        setTimeout(() => {
+            feedback.style.display = "none";
+            nextBtn.style.display = "inline-block";
+        }, 1500);
+    }
+
+    function highlightChoice(choice) {
+        resetHighlight();
+        if (choice === "ialah") btnIalah.classList.add("active-ialah");
+        if (choice === "adalah") btnAdalah.classList.add("active-adalah");
+    }
+
+    function resetHighlight() {
+        btnIalah.classList.remove("active-ialah");
+        btnAdalah.classList.remove("active-adalah");
+    }
+
+    window.nextQuestion = function() {
+        currentQuestion++;
+        if (currentQuestion < questions.length) {
+            showQuestion();
+        } else {
+            sentenceText.innerText = `Tamat! Skor akhir anda: ${score}/${questions.length}`;
+            nextBtn.style.display = "none";
+        }
+    }
+
+    // Mula permainan
+    setupFace();
+    showQuestion();
+</script>
+
+</body>
+</html>
